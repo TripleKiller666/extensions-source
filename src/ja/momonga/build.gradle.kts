@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "MomonGA"
-    versionCode = 2
+    versionCode = 10
     contentWarning = ContentWarning.NSFW
     libVersion = "1.6"
 

@@ -1,0 +1,137 @@
+name: Build custom MomonGA
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - custom-momonga
+    paths:
+      - 'src/ja/momonga/**'
+      - '.github/workflows/custom-momonga.yml'
+      - '.github/scripts/publish-custom-momonga.py'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-momonga
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out custom branch
+        uses: actions/checkout@v4
+        with:
+          ref: custom-momonga
+          fetch-depth: 0
+
+      - name: Merge upstream into the working tree
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/keiyoushi/extensions-source.git
+          git fetch --no-tags upstream main
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+          # The merge only lives in this run (pushing it would need the workflows permission).
+          # Our MomonGA changes win every conflict; files we deleted stay deleted.
+          if ! git merge --no-edit -X ours upstream/main; then
+            git diff --name-only --diff-filter=U | while read -r f; do
+              if git cat-file -e "HEAD:$f" 2>/dev/null; then git checkout --ours -- "$f" && git add -- "$f"; else git rm -q -- "$f"; fi
+            done
+            git commit --no-edit
+          fi
+
+          git fetch --no-tags origin +refs/heads/repo:refs/remotes/origin/repo 2>/dev/null || true
+          LAST_SHA=$(git show origin/repo:build-state.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["upstreamSha"])' 2>/dev/null || true)
+          BUILD=true
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -n "$LAST_SHA" ] && git cat-file -e "$LAST_SHA" 2>/dev/null; then
+            if git diff --quiet "$LAST_SHA" "$UPSTREAM_SHA" -- src/ja/momonga core gradle; then
+              BUILD=false
+              echo "No upstream changes that affect MomonGA since $LAST_SHA."
+            fi
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+
+      - name: Set versionCode
+        if: steps.sync.outputs.build == 'true'
+        run: |
+          python3 - <<'EOF'
+          import re, subprocess
+          path = "src/ja/momonga/build.gradle.kts"
+          pattern = re.compile(r"(versionCode\s*=\s*)(\d+)")
+          ours = int(pattern.search(open(path, encoding="utf-8").read()).group(2))
+          upstream = subprocess.run(["git", "show", f"upstream/main:{path}"], capture_output=True, text=True).stdout
+          match = pattern.search(upstream)
+          theirs = int(match.group(2)) if match else 0
+          # run_number only grows, so every published build outranks the previous one and upstream's
+          new = max(ours, theirs + 1) + int("${{ github.run_number }}")
+          content = pattern.sub(lambda m: m.group(1) + str(new), open(path, encoding="utf-8").read(), count=1)
+          open(path, "w", encoding="utf-8").write(content)
+          print(f"versionCode: ours={ours} upstream={theirs} -> {new}")
+          EOF
+
+      - name: Prepare signing key
+        if: steps.sync.outputs.build == 'true'
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::Add the SIGNING_KEY, ALIAS, KEY_STORE_PASSWORD and KEY_PASSWORD repository secrets first."
+            exit 1
+          fi
+          echo "$SIGNING_KEY" | base64 -d > signingkey.jks
+          FINGERPRINT=$(keytool -exportcert -keystore signingkey.jks -storepass "$KEY_STORE_PASSWORD" -alias "$ALIAS" | sha256sum | cut -d' ' -f1)
+          echo "SIGNING_FINGERPRINT=$FINGERPRINT" >> "$GITHUB_ENV"
+
+      - name: Set up JDK
+        if: steps.sync.outputs.build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version: 25
+          distribution: temurin
+
+      - name: Set up Gradle
+        if: steps.sync.outputs.build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build MomonGA
+        if: steps.sync.outputs.build == 'true'
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :src:ja:momonga:assembleRelease
+
+      - name: Publish to repo branch
+        if: steps.sync.outputs.build == 'true'
+        run: |
+          if git rev-parse -q --verify origin/repo >/dev/null; then
+            git worktree add repo-out origin/repo
+            git -C repo-out checkout -B repo
+          else
+            git worktree add --orphan -b repo repo-out
+          fi
+          python3 -m pip install --user --quiet protobuf
+          python3 .github/scripts/publish-custom-momonga.py repo-out "${{ github.repository }}" "$SIGNING_FINGERPRINT" "${{ steps.sync.outputs.upstream_sha }}"
+          cd repo-out
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing changed."
+          else
+            git commit -m "Publish MomonGA from upstream ${{ steps.sync.outputs.upstream_sha }}"
+            git push origin repo
+          fi
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f signingkey.jks
