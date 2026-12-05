@@ -1,5 +1,10 @@
 package eu.kanade.tachiyomi.extension.ja.momonga
 
+import android.content.SharedPreferences
+import androidx.preference.EditTextPreference
+import androidx.preference.ListPreference
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
@@ -17,8 +22,14 @@ import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.jsonInstance
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonString
 import keiyoushi.utils.tryParseDateTime
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -28,71 +39,83 @@ import org.jsoup.nodes.Element
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 
 @Source
-abstract class MomonGA : KeiSource() {
+abstract class MomonGA :
+    KeiSource(),
+    ConfigurableSource {
     override val supportsLatest = true
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(permits = 2, period = 1.seconds)
+    private val preferences: SharedPreferences by getPreferencesLazy()
+
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(RetryInterceptor())
+        .rateLimit(permits = 2, period = 1.seconds) { it.host != TRANSLATE_HOST }
 
     private val dateFormat = DateTimeFormatter.ofPattern("yyyy年M月d日H時", Locale.ROOT)
 
-    override suspend fun getPopularManga(page: Int): MangasPage = parseMangaList(client.get(pagedUrl("popularity", page), Fetch.DOCUMENT))
+    // Tag chips search by their label, so remember which archive each label linked to. Persisted so taps keep
+    // working after a restart for library entries whose details aren't fetched again.
+    private val tagRoutes by lazy { StoredMap(PREF_TAG_ROUTES, MAX_ROUTES) }
+    private val translations by lazy { StoredMap(PREF_TRANSLATIONS, MAX_TRANSLATIONS) }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = parseMangaList(client.get(latestUrl(page), Fetch.DOCUMENT))
+    // ============================== Listing ===============================
+
+    override suspend fun getPopularManga(page: Int): MangasPage {
+        val feed = preferences.getString(PREF_POPULAR_FEED, POPULAR_FEEDS[0].second)!!
+        return parseMangaList(client.get(Routes.categoryUrl(baseUrl, feed, page), Fetch.DOCUMENT))
+    }
+
+    override suspend fun getLatestUpdates(page: Int): MangasPage = parseMangaList(client.get(Routes.latestUrl(baseUrl, page), Fetch.DOCUMENT))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val trimmedQuery = query.trim()
-        val taxonomyType = filters.firstInstanceOrNull<TaxonomyTypeFilter>()?.toUriPart().orEmpty()
+        if (trimmedQuery.isNotEmpty()) {
+            routeFor(trimmedQuery)?.let { return getArchive(Routes.archiveUrl(baseUrl, it, page)) }
+            Routes.parsePrefixedQuery(trimmedQuery)?.let { return getTaxonomy(it, page) }
+
+            val original = Routes.stripTranslation(trimmedQuery)
+            val keyword = if (original != trimmedQuery && TagDictionary.needsTranslation(original)) original else trimmedQuery
+            return parseMangaList(client.get(Routes.keywordUrl(baseUrl, keyword, page), Fetch.DOCUMENT))
+        }
+
         val taxonomyQuery = filters.firstInstanceOrNull<TaxonomyQueryFilter>()?.state?.trim().orEmpty()
-        val quickTag = filters.firstInstanceOrNull<QuickTagFilter>()
+        if (taxonomyQuery.isNotEmpty()) {
+            routeFor(taxonomyQuery)?.let { return getArchive(Routes.archiveUrl(baseUrl, it, page)) }
+            val segment = filters.firstInstance<TaxonomyTypeFilter>().toUriPart()
+            return getArchive(Routes.taxonomyUrl(baseUrl, segment, Routes.slugify(taxonomyQuery), page))
+        }
 
-        val url = baseUrl.toHttpUrl().newBuilder().apply {
-            when {
-                trimmedQuery.isNotEmpty() -> {
-                    // Tag chips on the details screen search by their text; route them to the archive the chip linked to
-                    val cachedPath = tagRouteCache[trimmedQuery.lowercase(Locale.ROOT)]
-                    val prefixedRoute = parsePrefixedQuery(trimmedQuery)
+        filters.firstInstanceOrNull<QuickTagFilter>()?.selectedQuery()?.let { quick ->
+            Routes.parsePrefixedQuery(quick)?.let { return getTaxonomy(it, page, quick.substringAfter(':')) }
+        }
 
-                    when {
-                        cachedPath != null -> {
-                            addEncodedPathSegments(cachedPath.trim('/'))
-                            addPageSuffix(page)
-                        }
-                        prefixedRoute != null -> {
-                            addPathSegment(prefixedRoute.first)
-                            addPathSegment(prefixedRoute.second)
-                            addPageSuffix(page)
-                        }
-                        else -> {
-                            if (page > 1) addPathSegments("page/$page/")
-                            addQueryParameter("s", trimmedQuery)
-                        }
-                    }
-                }
-                taxonomyQuery.isNotEmpty() -> {
-                    val cachedPath = tagRouteCache[taxonomyQuery.lowercase(Locale.ROOT)]
-                    if (cachedPath != null) {
-                        addEncodedPathSegments(cachedPath.trim('/'))
-                    } else {
-                        addPathSegment(taxonomyType)
-                        addPathSegment(taxonomyQuery.toSlug())
-                    }
-                    addPageSuffix(page)
-                }
-                quickTag != null && quickTag.isSelected() -> {
-                    val (type, slug) = quickTag.toPathPair()
-                    addPathSegment(type)
-                    addPathSegment(slug)
-                    addPageSuffix(page)
-                }
-                else -> return getCategoryList(filters.firstInstance<CategoryFilter>().toUriPart(), page)
-            }
-        }.build()
+        val category = filters.firstInstance<CategoryFilter>().toUriPart()
+        if (category.isEmpty()) return getLatestUpdates(page)
+        return parseMangaList(client.get(Routes.categoryUrl(baseUrl, category, page), Fetch.DOCUMENT))
+    }
 
-        return parseMangaList(client.get(url, Fetch.DOCUMENT))
+    private suspend fun getTaxonomy(route: Pair<String, String>, page: Int, name: String? = null): MangasPage {
+        val (segment, slug) = route
+        val cached = name?.let(::routeFor)?.takeIf { it.startsWith("/$segment/") }
+        val url = cached?.let { Routes.archiveUrl(baseUrl, it, page) } ?: Routes.taxonomyUrl(baseUrl, segment, slug, page)
+        return getArchive(url)
+    }
+
+    private fun routeFor(label: String): String? = tagRoutes[label.lowercase(Locale.ROOT)]
+        ?: tagRoutes[Routes.stripTranslation(label).lowercase(Locale.ROOT)]
+
+    private suspend fun getArchive(url: HttpUrl): MangasPage {
+        val response = client.get(url, Fetch.DOCUMENT, ensureSuccess = false)
+        if (response.code == 404) {
+            response.close()
+            return MangasPage(emptyList(), false)
+        }
+        if (!response.isSuccessful) {
+            response.close()
+            throw Exception("HTTP error ${response.code}")
+        }
+        return parseMangaList(response)
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -102,27 +125,6 @@ abstract class MomonGA : KeiSource() {
         return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
             .apply { initialized = true }
     }
-
-    private fun HttpUrl.Builder.addPageSuffix(page: Int) {
-        if (page > 1) addPathSegments("page/$page/") else addPathSegment("")
-    }
-
-    private suspend fun getCategoryList(segment: String, page: Int): MangasPage = if (segment.isEmpty()) {
-        getLatestUpdates(page)
-    } else {
-        parseMangaList(client.get(pagedUrl(segment, page), Fetch.DOCUMENT))
-    }
-
-    private fun pagedUrl(segment: String, page: Int): HttpUrl = baseUrl.toHttpUrl().newBuilder().apply {
-        addPathSegment(segment)
-        addPageSuffix(page)
-    }.build()
-
-    // The homepage is a multi-section layout without pagination; a blank search is the site's only paginated newest-first feed
-    private fun latestUrl(page: Int): HttpUrl = baseUrl.toHttpUrl().newBuilder().apply {
-        if (page > 1) addPathSegments("page/$page/")
-        addQueryParameter("s", " ")
-    }.build()
 
     private fun parseMangaList(response: Response): MangasPage {
         val document = response.asJsoup()
@@ -149,6 +151,8 @@ abstract class MomonGA : KeiSource() {
         return MangasPage(mangas, hasNextPage)
     }
 
+    // =============================== Details ==============================
+
     override suspend fun fetchMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
@@ -159,45 +163,50 @@ abstract class MomonGA : KeiSource() {
         val chapterUrl = response.request.url.encodedPath
         val document = response.asJsoup()
 
+        val typeLinks = document.select("#post-category a").mapNotNull(::toTagLink)
+        val groups = document.select("#post-tag > div.post-tag-table").map { div ->
+            div.selectFirst("div.post-tag-title")?.text().orEmpty() to div.select("div.post-tags > a").mapNotNull(::toTagLink)
+        }
+        val allLinks = typeLinks + groups.flatMap { it.second }
+        val translated = translate(allLinks.map { it.name })
+
+        val routes = HashMap<String, String>()
+        fun label(link: TagLink): String {
+            val display = Routes.withTranslation(link.name, translated[link.name])
+            routes[link.name.lowercase(Locale.ROOT)] = link.path
+            routes[display.lowercase(Locale.ROOT)] = link.path
+            return display
+        }
+
         val details = SManga.create().apply {
             url = chapterUrl
             val descriptionBuilder = MarkdownDescription.Builder()
                 .info(document.selectFirst("#post-number")?.text())
+            val genres = LinkedHashSet<String>()
+            typeLinks.mapTo(genres, ::label)
 
-            val allGenres = LinkedHashSet<String>()
-
-            document.select("#post-tag > div.post-tag-table").forEach { div ->
-                val tags = mutableListOf<String>()
-
-                for (link in div.select("div.post-tags > a")) {
-                    val tagText = link.text().trim()
-                    if (tagText.isEmpty()) continue
-                    tags.add(tagText)
-
-                    val encodedPath = link.absUrl("href").toHttpUrlOrNull()?.encodedPath
-                    if (!encodedPath.isNullOrEmpty() && encodedPath != "/") {
-                        tagRouteCache[tagText.lowercase(Locale.ROOT)] = encodedPath
-                    }
-                }
-
-                when (val label = div.selectFirst("div.post-tag-title")?.text().orEmpty()) {
-                    "サークル" -> artist = tags.joinToString()
-                    "作者" -> author = tags.joinToString()
-                    "内容" -> allGenres.addAll(tags)
+            for ((title, links) in groups) {
+                when (title) {
+                    // Names stay untranslated, but their routes are still remembered for search
+                    "サークル" -> artist = links.onEach(::label).joinToString { it.name }
+                    "作者" -> author = links.onEach(::label).joinToString { it.name }
+                    "内容" -> links.mapTo(genres, ::label)
                     else -> {
-                        if (label.isNotEmpty()) descriptionBuilder.field(label, tags)
-                        allGenres.addAll(tags)
+                        val labels = links.map(::label)
+                        if (title.isNotEmpty()) descriptionBuilder.field(title, labels)
+                        genres.addAll(labels)
                     }
                 }
             }
 
-            genre = allGenres.joinToString()
+            genre = genres.joinToString()
             description = descriptionBuilder.build()
             title = document.selectFirst("#post-data > h1")?.text() ?: manga.title
             thumbnail_url = document.selectFirst("#post-hentai img")?.imageUrl()
             status = SManga.COMPLETED
             update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
         }
+        tagRoutes.putAll(routes)
 
         val chapter = SChapter.create().apply {
             name = "単一章"
@@ -209,6 +218,59 @@ abstract class MomonGA : KeiSource() {
         return SMangaUpdate(details, listOf(chapter))
     }
 
+    private class TagLink(val name: String, val path: String)
+
+    private fun toTagLink(link: Element): TagLink? {
+        val name = link.text().trim().takeIf { it.isNotEmpty() } ?: return null
+        val path = link.absUrl("href").toHttpUrlOrNull()?.encodedPath?.takeIf { it != "/" } ?: return null
+        return TagLink(name, path)
+    }
+
+    // ============================= Translation ============================
+
+    /** Returns English names for the Japanese ones it can translate, per the user's translation setting. */
+    private suspend fun translate(names: List<String>): Map<String, String> {
+        val mode = preferences.getString(PREF_TRANSLATION, TRANSLATION_DICTIONARY)
+        if (mode == TRANSLATION_OFF) return emptyMap()
+
+        val result = HashMap<String, String>()
+        val missing = ArrayList<String>()
+        for (name in names.distinct().filter(TagDictionary::needsTranslation)) {
+            val known = TagDictionary.translate(name) ?: translations[name]
+            if (known != null) result[name] = known else missing.add(name)
+        }
+
+        if (mode == TRANSLATION_ONLINE && missing.isNotEmpty()) {
+            // Optional extra; a failed lookup just leaves those names untranslated
+            val online = runCatching { translateOnline(missing) }.getOrDefault(emptyMap())
+            translations.putAll(online)
+            result.putAll(online)
+        }
+        return result
+    }
+
+    private suspend fun translateOnline(names: List<String>): Map<String, String> {
+        val url = HttpUrl.Builder().scheme("https").host(TRANSLATE_HOST)
+            .addPathSegments("translate_a/single")
+            .addQueryParameter("client", "gtx")
+            .addQueryParameter("sl", "ja")
+            .addQueryParameter("tl", "en")
+            .addQueryParameter("dt", "t")
+            .addQueryParameter("q", names.joinToString("\n"))
+            .build()
+        val body = client.get(url, Fetch.XHR).use { it.body.string() }
+
+        val wanted = names.toSet()
+        return jsonInstance.parseToJsonElement(body).jsonArray[0].jsonArray.mapNotNull { segment ->
+            val parts = segment.jsonArray
+            val original = parts[1].jsonPrimitive.content.trim()
+            val english = parts[0].jsonPrimitive.content.trim()
+            if (original in wanted && english.isNotEmpty()) original to english else null
+        }.toMap()
+    }
+
+    // ================================ Pages ===============================
+
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
 
@@ -216,46 +278,97 @@ abstract class MomonGA : KeiSource() {
             .mapIndexed { index, imageUrl -> Page(index, imageUrl = imageUrl) }
     }
 
+    // Lazy-loaded images keep the real URL in a data-* attribute and an inline placeholder in src
+    private fun Element.imageUrl(): String? = sequenceOf("data-src", "data-lazy-src", "data-original", "src")
+        .map { absUrl(it) }
+        .firstOrNull { it.isNotEmpty() && !it.startsWith("data:") }
+
+    // =============================== Filters ==============================
+
     override fun getFilterList(data: JsonElement?) = FilterList(
         CategoryFilter(),
         Filter.Separator(),
         Filter.Header("タグ・属性検索 (検索バーが空の時に有効)"),
         TaxonomyTypeFilter(),
         TaxonomyQueryFilter(),
-        QuickTagFilter(),
+        QuickTagFilter(quickTags()),
     )
 
-    private fun parsePrefixedQuery(query: String): Pair<String, String>? {
-        val match = PREFIX_REGEX.matchEntire(query) ?: return null
-        val value = match.groupValues[2].toSlug()
-        if (value.isEmpty()) return null
-
-        val segment = when (match.groupValues[1].lowercase(Locale.ROOT)) {
-            "tag", "内容" -> "tag"
-            "parody", "原作", "パロディ" -> "parody"
-            "character", "キャラ", "キャラクター" -> "character"
-            "circle", "group", "サークル" -> "group"
-            "artist", "author", "作者" -> "cartoonist"
-            else -> return null
-        }
-        return segment to value
+    private fun quickTags(): List<String> {
+        val stored = preferences.getString(PREF_QUICK_TAGS, null) ?: return DEFAULT_QUICK_TAGS
+        return stored.split('\n', ',', '、').map { it.trim() }.filter { Routes.parsePrefixedQuery(it) != null }
     }
 
-    private fun String.toSlug(): String = trim().lowercase(Locale.ROOT).replace(WHITESPACE_REGEX, "-")
+    // ============================= Preferences ============================
 
-    // Lazy-loaded images keep the real URL in a data-* attribute and an inline placeholder in src
-    private fun Element.imageUrl(): String? = sequenceOf("data-src", "data-lazy-src", "data-original", "src")
-        .map { absUrl(it) }
-        .firstOrNull { it.isNotEmpty() && !it.startsWith("data:") }
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        ListPreference(screen.context).apply {
+            key = PREF_POPULAR_FEED
+            title = "人気タブの内容 (Popular tab feed)"
+            entries = POPULAR_FEEDS.map { it.first }.toTypedArray()
+            entryValues = POPULAR_FEEDS.map { it.second }.toTypedArray()
+            setDefaultValue(POPULAR_FEEDS[0].second)
+            summary = "%s"
+        }.also(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_TRANSLATION
+            title = "タグ翻訳 (Tag translation)"
+            entries = arrayOf("Off", "Built-in dictionary", "Dictionary + online translation")
+            entryValues = arrayOf(TRANSLATION_OFF, TRANSLATION_DICTIONARY, TRANSLATION_ONLINE)
+            setDefaultValue(TRANSLATION_DICTIONARY)
+            summary = "%s\nShows Japanese tags as \"東方Project (Touhou Project)\". Online translation sends untranslated " +
+                "tag names to Google Translate. Applies to titles when their details are refreshed."
+        }.also(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_QUICK_TAGS
+            title = "クイックタグ (Quick tags)"
+            summary = "One per line (or comma separated): tag:, parody:, character:, circle:, artist: followed by the " +
+                "name, e.g. parody:東方Project. Leave empty for none."
+            dialogTitle = title
+            setDefaultValue(DEFAULT_QUICK_TAGS.joinToString("\n"))
+            setOnBindEditTextListener { it.isSingleLine = false }
+        }.also(screen::addPreference)
+    }
+
+    /** A size-capped map persisted as JSON in the source preferences; oldest entries are dropped first. */
+    private inner class StoredMap(private val key: String, private val maxSize: Int) {
+        private val map: LinkedHashMap<String, String> = runCatching {
+            preferences.getString(key, null)?.parseAs<Map<String, String>>()
+        }.getOrNull().orEmpty().let(::LinkedHashMap)
+
+        @Synchronized
+        operator fun get(name: String): String? = map[name]
+
+        @Synchronized
+        fun putAll(entries: Map<String, String>) {
+            if (entries.all { (k, v) -> map[k] == v }) return
+            entries.forEach { (k, v) ->
+                map.remove(k)
+                map[k] = v
+            }
+            while (map.size > maxSize) map.remove(map.keys.first())
+            preferences.edit().putString(key, map.toMap().toJsonString()).apply()
+        }
+    }
 
     companion object {
         private val POST_PATH = Regex("""/[a-z]+/mo\d+/?""")
-        private val PREFIX_REGEX = Regex(
-            """^(tag|内容|parody|原作|パロディ|character|キャラ|キャラクター|circle|group|サークル|artist|author|作者):(.+)$""",
-            RegexOption.IGNORE_CASE,
-        )
-        private val WHITESPACE_REGEX = Regex("""\s+""")
         private val ZONE = ZoneId.of("Asia/Tokyo")
-        private val tagRouteCache = ConcurrentHashMap<String, String>()
+
+        private const val TRANSLATE_HOST = "translate.googleapis.com"
+
+        private const val PREF_POPULAR_FEED = "popular_feed"
+        private const val PREF_TRANSLATION = "tag_translation"
+        private const val PREF_QUICK_TAGS = "quick_tags"
+        private const val PREF_TAG_ROUTES = "tag_routes"
+        private const val PREF_TRANSLATIONS = "tag_translations"
+        private const val MAX_ROUTES = 5000
+        private const val MAX_TRANSLATIONS = 5000
+
+        private const val TRANSLATION_OFF = "off"
+        private const val TRANSLATION_DICTIONARY = "dictionary"
+        private const val TRANSLATION_ONLINE = "online"
     }
 }

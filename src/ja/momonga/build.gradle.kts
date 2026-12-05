@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "MomonGA"
-    versionCode = 10
+    versionCode = 11
     contentWarning = ContentWarning.NSFW
     libVersion = "1.6"
 
@@ -15,4 +15,9 @@ keiyoushi {
         lang = "ja"
         baseUrl = "https://momon-ga.com"
     }
+}
+
+// The @Source processor only sees the test sources in unit-test variants and fails; tests don't need its output
+tasks.matching { it.name.startsWith("ksp") && it.name.endsWith("UnitTestKotlin") }.configureEach {
+    enabled = false
 }

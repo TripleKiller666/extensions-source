@@ -11,6 +11,7 @@ on:
       - 'src/ja/momonga/**'
       - '.github/workflows/custom-momonga.yml'
       - '.github/scripts/publish-custom-momonga.py'
+      - '.github/scripts/check-momonga-site.py'
 
 permissions:
   contents: write
@@ -20,6 +21,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A failed scheduled run makes GitHub email you, so this doubles as the breakage alert
+  site-check:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: custom-momonga
+          sparse-checkout: .github/scripts
+      - name: Check momon-ga.com still matches the extension
+        run: |
+          python3 -m pip install --user --quiet beautifulsoup4
+          python3 .github/scripts/check-momonga-site.py
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -110,7 +126,7 @@ jobs:
           ALIAS: ${{ secrets.ALIAS }}
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :src:ja:momonga:assembleRelease
+        run: ./gradlew :src:ja:momonga:testDebugUnitTest :src:ja:momonga:assembleRelease
 
       - name: Publish to repo branch
         if: steps.sync.outputs.build == 'true'

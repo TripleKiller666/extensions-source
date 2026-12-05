@@ -20,13 +20,13 @@ class TaxonomyTypeFilter :
 
 class TaxonomyQueryFilter : Filter.Text("タグ名 / スラッグ (Tag / Slug)")
 
-class QuickTagFilter :
+/** Entries use the search prefix syntax, e.g. `parody:東方Project`, so users can edit them in settings. */
+class QuickTagFilter(private val entries: List<String>) :
     Filter.Select<String>(
         "人気タグ・パロディ (Quick Select)",
-        QUICK_TAGS.map { it.first }.toTypedArray(),
+        arrayOf("指定なし (None)") + entries,
     ) {
-    fun isSelected() = state > 0
-    fun toPathPair() = QUICK_TAGS[state].second
+    fun selectedQuery(): String? = entries.getOrNull(state - 1)
 }
 
 private val CATEGORIES = arrayOf(
@@ -47,19 +47,25 @@ private val TAXONOMIES = arrayOf(
     "キャラクター (Character)" to "character",
 )
 
-private val QUICK_TAGS = arrayOf(
-    "指定なし (None)" to ("" to ""),
-    "パロディ: オリジナル (Original)" to ("parody" to "オリジナル"),
-    "パロディ: 東方Project" to ("parody" to "東方project"),
-    "パロディ: 艦隊これくしょん" to ("parody" to "艦隊これくしょん-艦これ-"),
-    "パロディ: ブルーアーカイブ" to ("parody" to "ブルーアーカイブ"),
-    "パロディ: Fate/Grand Order" to ("parody" to "fate-grand-order"),
-    "内容: フルカラー (Full Color)" to ("tag" to "full-color"),
-    "内容: 単行本 (Tankoubon)" to ("tag" to "tankoubon"),
-    "内容: 処女 (Virgin)" to ("tag" to "処女"),
-    "内容: 巨乳 (Big Breasts)" to ("tag" to "big-breasts"),
-    "内容: 中出し (Nakadashi)" to ("tag" to "nakadashi"),
-    "内容: パイズリ (Paizuri)" to ("tag" to "paizuri"),
-    "内容: 眼鏡 (Glasses)" to ("tag" to "glasses"),
-    "内容: 制服 (Schoolgirl Uniform)" to ("tag" to "schoolgirl-uniform"),
+val DEFAULT_QUICK_TAGS = listOf(
+    "parody:オリジナル",
+    "parody:東方Project",
+    "parody:艦隊これくしょん -艦これ-",
+    "parody:ブルーアーカイブ",
+    "parody:Fate/Grand Order",
+    "tag:full color",
+    "tag:tankoubon",
+    "tag:処女",
+    "tag:big breasts",
+    "tag:nakadashi",
+    "tag:paizuri",
+    "tag:glasses",
+    "tag:schoolgirl uniform",
+)
+
+val POPULAR_FEEDS = arrayOf(
+    "人気 (Popular)" to "popularity",
+    "急上昇 (Trending)" to "trend",
+    "高評価 (Top Rated)" to "rated",
+    "コメント指数 (Comments)" to "comments",
 )
