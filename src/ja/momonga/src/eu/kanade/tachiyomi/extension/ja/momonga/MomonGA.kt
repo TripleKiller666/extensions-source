@@ -25,13 +25,20 @@ import java.util.Locale
 
 @Source
 abstract class MomonGA : KeiSource() {
-    override val supportsLatest = false
+    override val supportsLatest = true
 
     private val dateFormat = DateTimeFormatter.ofPattern("yyyy年M月d日H時", Locale.ROOT)
 
     override suspend fun getPopularManga(page: Int): MangasPage = parseMangaList(client.get("$baseUrl/popularity/", Fetch.DOCUMENT))
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = throw UnsupportedOperationException()
+    // The homepage has no pagination; a blank search is the site's paginated newest-first feed
+    override suspend fun getLatestUpdates(page: Int): MangasPage {
+        val url = baseUrl.toHttpUrl().newBuilder().apply {
+            if (page > 1) addPathSegments("page/$page/")
+            addQueryParameter("s", " ")
+        }.build()
+        return parseMangaList(client.get(url, Fetch.DOCUMENT))
+    }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = baseUrl.toHttpUrl().newBuilder().apply {
@@ -58,14 +65,17 @@ abstract class MomonGA : KeiSource() {
     private fun parseMangaList(response: Response): MangasPage {
         val document = response.asJsoup()
 
+        val postList = document.selectFirst("div.post-list") ?: return MangasPage(emptyList(), false)
+
         // The ranking pages repeat their list
-        val mangas = document.selectFirst("div.post-list")!!.select("> a").map { element ->
+        val mangas = postList.select("> a").mapNotNull { element ->
+            val title = element.selectFirst("span")?.text()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             SManga.create().apply {
                 setUrlWithoutDomain(element.absUrl("href"))
-                title = element.selectFirst("span")!!.text()
+                this.title = title
                 thumbnail_url = element.selectFirst("div.post-list-image > img")?.absUrl("src")
             }
-        }
+        }.distinctBy { it.url }
 
         return MangasPage(mangas, document.selectFirst("div.wp-pagenavi > a.nextpostslink") != null)
     }
