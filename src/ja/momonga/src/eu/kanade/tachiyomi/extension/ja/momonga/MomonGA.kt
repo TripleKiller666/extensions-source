@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
@@ -15,6 +16,7 @@ import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.source.SMangaUpdate
@@ -28,8 +30,11 @@ import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
 import keiyoushi.utils.tryParseDateTime
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.FormBody
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -39,6 +44,7 @@ import org.jsoup.nodes.Element
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 
 @Source
@@ -56,10 +62,18 @@ abstract class MomonGA :
 
     // Tag chips search by their label, so remember which archive each label linked to. Persisted so taps keep
     // working after a restart for library entries whose details aren't fetched again.
-    private val tagRoutes by lazy { StoredMap(PREF_TAG_ROUTES, MAX_ROUTES) }
-    private val translations by lazy { StoredMap(PREF_TRANSLATIONS, MAX_TRANSLATIONS) }
+    private val tagRoutes by lazy { StoredMap(PREF_TAG_ROUTES, 5000) }
+    private val tagTranslations by lazy { StoredMap(PREF_TRANSLATIONS, 5000) }
+    private val titleTranslations by lazy { StoredMap(PREF_TITLE_TRANSLATIONS, 5000) }
 
-    // ============================== Listing ===============================
+    // Romaji for circle/author names; a failed lookup is stored as FAILED_PREFIX + time so it's retried monthly
+    private val nameRomaji by lazy { StoredMap(PREF_NAME_ROMAJI, 5000) }
+
+    // An extension can't see the library, so these approximate "already seen"
+    private val openedTitles by lazy { StoredMap(PREF_OPENED, 10000) }
+    private val readTitles by lazy { StoredMap(PREF_READ, 10000) }
+
+    // =============================== Browse ===============================
 
     override suspend fun getPopularManga(page: Int): MangasPage {
         val feed = preferences.getString(PREF_POPULAR_FEED, POPULAR_FEEDS[0].second)!!
@@ -69,43 +83,58 @@ abstract class MomonGA :
     override suspend fun getLatestUpdates(page: Int): MangasPage = parseMangaList(client.get(Routes.latestUrl(baseUrl, page), Fetch.DOCUMENT))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val trimmedQuery = query.trim()
-        if (trimmedQuery.isNotEmpty()) {
-            routeFor(trimmedQuery)?.let { return getArchive(Routes.archiveUrl(baseUrl, it, page)) }
-            Routes.parsePrefixedQuery(trimmedQuery)?.let { return getTaxonomy(it, page) }
+        val sort = filters.firstInstanceOrNull<SortFilter>()?.toParams().orEmpty()
+        val hide = HideOptions(
+            opened = filters.firstInstanceOrNull<HideOpenedFilter>()?.state == true,
+            read = filters.firstInstanceOrNull<HideReadFilter>()?.state == true,
+        )
 
-            val original = Routes.stripTranslation(trimmedQuery)
-            val keyword = if (original != trimmedQuery && TagDictionary.needsTranslation(original)) original else trimmedQuery
-            return parseMangaList(client.get(Routes.keywordUrl(baseUrl, keyword, page), Fetch.DOCUMENT))
+        val parsed = Routes.parseSearch(query, ::routeFor)
+        val terms = parsed.terms.toMutableList()
+        var keyword = parsed.keyword
+        if (terms.isEmpty() && keyword.isNotEmpty()) {
+            // A tapped translated chip whose route isn't remembered: search the original name
+            val original = Routes.stripTranslation(keyword)
+            if (original != keyword && TagDictionary.needsTranslation(original)) keyword = original
         }
+        terms += drawerTerms(filters)
 
-        val taxonomyQuery = filters.firstInstanceOrNull<TaxonomyQueryFilter>()?.state?.trim().orEmpty()
-        if (taxonomyQuery.isNotEmpty()) {
-            routeFor(taxonomyQuery)?.let { return getArchive(Routes.archiveUrl(baseUrl, it, page)) }
-            val segment = filters.firstInstance<TaxonomyTypeFilter>().toUriPart()
-            return getArchive(Routes.taxonomyUrl(baseUrl, segment, Routes.slugify(taxonomyQuery), page))
+        if (keyword.isEmpty() && terms.isEmpty()) {
+            val category = filters.firstInstance<CategoryFilter>().toUriPart()
+            val url = when {
+                category.isEmpty() -> Routes.latestUrl(baseUrl, page, sort)
+                category in RANKINGS -> Routes.categoryUrl(baseUrl, category, page)
+                else -> Routes.categoryUrl(baseUrl, category, page, sort)
+            }
+            return getListing(url, hide)
         }
-
-        filters.firstInstanceOrNull<QuickTagFilter>()?.selectedQuery()?.let { quick ->
-            Routes.parsePrefixedQuery(quick)?.let { return getTaxonomy(it, page, quick.substringAfter(':')) }
-        }
-
-        val category = filters.firstInstance<CategoryFilter>().toUriPart()
-        if (category.isEmpty()) return getLatestUpdates(page)
-        return parseMangaList(client.get(Routes.categoryUrl(baseUrl, category, page), Fetch.DOCUMENT))
+        return getListing(Routes.searchUrl(baseUrl, ParsedSearch(keyword, terms.distinct()), sort, page), hide)
     }
 
-    private suspend fun getTaxonomy(route: Pair<String, String>, page: Int, name: String? = null): MangasPage {
-        val (segment, slug) = route
-        val cached = name?.let(::routeFor)?.takeIf { it.startsWith("/$segment/") }
-        val url = cached?.let { Routes.archiveUrl(baseUrl, it, page) } ?: Routes.taxonomyUrl(baseUrl, segment, slug, page)
-        return getArchive(url)
+    private fun drawerTerms(filters: FilterList): List<Term> {
+        val terms = ArrayList<Term>()
+        val types = filters.filterIsInstance<TaxonomyTypeFilter>()
+        filters.filterIsInstance<TaxonomyQueryFilter>().forEachIndexed { index, field ->
+            val name = field.state.trim()
+            val segment = types.getOrNull(index)?.toUriPart() ?: return@forEachIndexed
+            if (name.isNotEmpty()) termFor(segment, name)?.let(terms::add)
+        }
+        filters.firstInstanceOrNull<QuickTagFilter>()?.selectedQuery()?.let { quick ->
+            val segment = Routes.parsePrefixedQuery(quick)?.first ?: return@let
+            termFor(segment, quick.substringAfter(':').replace('_', ' '))?.let(terms::add)
+        }
+        return terms
+    }
+
+    private fun termFor(segment: String, name: String): Term? {
+        routeFor(name.lowercase(Locale.ROOT))?.let(Routes::termForPath)?.takeIf { it.queryVar == segment }?.let { return it }
+        return Routes.slugify(name).takeIf { it.isNotEmpty() }?.let { Routes.termForSlug(segment, it) }
     }
 
     private fun routeFor(label: String): String? = tagRoutes[label.lowercase(Locale.ROOT)]
         ?: tagRoutes[Routes.stripTranslation(label).lowercase(Locale.ROOT)]
 
-    private suspend fun getArchive(url: HttpUrl): MangasPage {
+    private suspend fun getListing(url: HttpUrl, hide: HideOptions): MangasPage {
         val response = client.get(url, Fetch.DOCUMENT, ensureSuccess = false)
         if (response.code == 404) {
             response.close()
@@ -115,7 +144,7 @@ abstract class MomonGA :
             response.close()
             throw Exception("HTTP error ${response.code}")
         }
-        return parseMangaList(response)
+        return parseMangaList(response, hide)
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -126,10 +155,14 @@ abstract class MomonGA :
             .apply { initialized = true }
     }
 
-    private fun parseMangaList(response: Response): MangasPage {
+    private class HideOptions(val opened: Boolean = false, val read: Boolean = false)
+
+    private suspend fun parseMangaList(response: Response, hide: HideOptions = HideOptions()): MangasPage {
         val document = response.asJsoup()
         val postList = document.selectFirst("div.post-list")
             ?: return MangasPage(emptyList(), false)
+        val hasNextPage = document.selectFirst("div.wp-pagenavi > a.nextpostslink") != null
+        val blacklist = titleBlacklist()
 
         // The ranking pages repeat their list
         val seenUrls = HashSet<String>()
@@ -139,17 +172,24 @@ abstract class MomonGA :
 
             val titleText = element.selectFirst("span")?.text()?.takeIf { it.isNotEmpty() }
                 ?: return@mapNotNull null
+            if (blacklist.any { titleText.contains(it, ignoreCase = true) }) return@mapNotNull null
 
             SManga.create().apply {
                 setUrlWithoutDomain(href)
                 title = titleText
                 thumbnail_url = element.selectFirst("div.post-list-image > img")?.imageUrl()
             }
-        }
+        }.filterNot { (hide.opened && openedTitles[it.url] != null) || (hide.read && readTitles[it.url] != null) }
 
-        val hasNextPage = document.selectFirst("div.wp-pagenavi > a.nextpostslink") != null
+        if (titleMode() == TITLES_REPLACE) {
+            val english = translateTitles(mangas.map { it.title })
+            mangas.forEach { manga -> english[manga.title]?.let { manga.title = it } }
+        }
         return MangasPage(mangas, hasNextPage)
     }
+
+    private fun titleBlacklist(): List<String> = preferences.getString(PREF_TITLE_BLACKLIST, "").orEmpty()
+        .split('\n', ',', '、').map { it.trim() }.filter { it.isNotEmpty() }
 
     // =============================== Details ==============================
 
@@ -162,38 +202,41 @@ abstract class MomonGA :
         val response = client.get(getMangaUrl(manga), Fetch.DOCUMENT)
         val chapterUrl = response.request.url.encodedPath
         val document = response.asJsoup()
+        if (fetchDetails) openedTitles.putAll(mapOf(chapterUrl to ""))
 
         val typeLinks = document.select("#post-category a").mapNotNull(::toTagLink)
         val groups = document.select("#post-tag > div.post-tag-table").map { div ->
             div.selectFirst("div.post-tag-title")?.text().orEmpty() to div.select("div.post-tags > a").mapNotNull(::toTagLink)
         }
-        val allLinks = typeLinks + groups.flatMap { it.second }
-        val translated = translate(allLinks.map { it.name })
+        val nameLinks = groups.filter { it.first in NAME_GROUPS }.flatMap { it.second }
+        val tagLinks = typeLinks + groups.filterNot { it.first in NAME_GROUPS }.flatMap { it.second }
+        val tagNames = translateTags(tagLinks.map { it.name })
+        val romaji = romanizeNames(nameLinks.map { it.name })
 
         val routes = HashMap<String, String>()
-        fun label(link: TagLink): String {
-            val display = Routes.withTranslation(link.name, translated[link.name])
+        fun label(link: TagLink, translations: Map<String, String>): String {
+            val display = Routes.withTranslation(link.name, translations[link.name])
             routes[link.name.lowercase(Locale.ROOT)] = link.path
             routes[display.lowercase(Locale.ROOT)] = link.path
             return display
         }
 
+        val originalTitle = document.selectFirst("#post-data > h1")?.text() ?: Routes.stripTranslation(manga.title)
         val details = SManga.create().apply {
             url = chapterUrl
             val descriptionBuilder = MarkdownDescription.Builder()
                 .info(document.selectFirst("#post-number")?.text())
             val genres = LinkedHashSet<String>()
-            typeLinks.mapTo(genres, ::label)
+            typeLinks.mapTo(genres) { label(it, tagNames) }
 
-            for ((title, links) in groups) {
-                when (title) {
-                    // Names stay untranslated, but their routes are still remembered for search
-                    "サークル" -> artist = links.onEach(::label).joinToString { it.name }
-                    "作者" -> author = links.onEach(::label).joinToString { it.name }
-                    "内容" -> links.mapTo(genres, ::label)
+            for ((group, links) in groups) {
+                when (group) {
+                    "サークル" -> artist = links.joinToString { label(it, romaji) }
+                    "作者" -> author = links.joinToString { label(it, romaji) }
+                    "内容" -> links.mapTo(genres) { label(it, tagNames) }
                     else -> {
-                        val labels = links.map(::label)
-                        if (title.isNotEmpty()) descriptionBuilder.field(title, labels)
+                        val labels = links.map { label(it, tagNames) }
+                        if (group.isNotEmpty()) descriptionBuilder.field(group, labels)
                         genres.addAll(labels)
                     }
                 }
@@ -201,7 +244,11 @@ abstract class MomonGA :
 
             genre = genres.joinToString()
             description = descriptionBuilder.build()
-            title = document.selectFirst("#post-data > h1")?.text() ?: manga.title
+            title = when (titleMode()) {
+                TITLES_DETAILS -> Routes.withTranslation(originalTitle, translateTitles(listOf(originalTitle))[originalTitle])
+                TITLES_REPLACE -> translateTitles(listOf(originalTitle))[originalTitle] ?: originalTitle
+                else -> originalTitle
+            }
             thumbnail_url = document.selectFirst("#post-hentai img")?.imageUrl()
             status = SManga.COMPLETED
             update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
@@ -228,51 +275,111 @@ abstract class MomonGA :
 
     // ============================= Translation ============================
 
-    /** Returns English names for the Japanese ones it can translate, per the user's translation setting. */
-    private suspend fun translate(names: List<String>): Map<String, String> {
+    private fun titleMode() = preferences.getString(PREF_TITLE_TRANSLATION, TITLES_DETAILS)
+
+    private fun nameFixes(): Map<String, String> = preferences.getString(PREF_NAME_FIXES, "").orEmpty()
+        .split('\n').mapNotNull { line ->
+            val original = line.substringBefore('=', "").trim()
+            val fixed = line.substringAfter('=', "").trim()
+            if (original.isEmpty() || fixed.isEmpty()) null else original to fixed
+        }.toMap()
+
+    /** English names for Japanese tags, per the tag translation setting. */
+    private suspend fun translateTags(names: List<String>): Map<String, String> {
         val mode = preferences.getString(PREF_TRANSLATION, TRANSLATION_DICTIONARY)
         if (mode == TRANSLATION_OFF) return emptyMap()
 
+        val fixes = nameFixes()
         val result = HashMap<String, String>()
         val missing = ArrayList<String>()
         for (name in names.distinct().filter(TagDictionary::needsTranslation)) {
-            val known = TagDictionary.translate(name) ?: translations[name]
+            val known = fixes[name] ?: TagDictionary.translate(name) ?: tagTranslations[name]
             if (known != null) result[name] = known else missing.add(name)
         }
 
         if (mode == TRANSLATION_ONLINE && missing.isNotEmpty()) {
-            // Optional extra; a failed lookup just leaves those names untranslated
-            val online = runCatching { translateOnline(missing) }.getOrDefault(emptyMap())
-            translations.putAll(online)
+            val online = translateOnline(missing)
+            tagTranslations.putAll(online)
             result.putAll(online)
         }
         return result
     }
 
-    private suspend fun translateOnline(names: List<String>): Map<String, String> {
-        val url = HttpUrl.Builder().scheme("https").host(TRANSLATE_HOST)
-            .addPathSegments("translate_a/single")
+    /** Romaji for circle and author names: user fixes win, lookups are remembered, failures retried monthly. */
+    private suspend fun romanizeNames(names: List<String>): Map<String, String> {
+        if (!preferences.getBoolean(PREF_ROMANIZE_NAMES, true)) return emptyMap()
+
+        val fixes = nameFixes()
+        val now = System.currentTimeMillis()
+        val result = HashMap<String, String>()
+        val missing = ArrayList<String>()
+        for (name in names.distinct().filter(TagDictionary::needsTranslation)) {
+            val fixed = fixes[name] ?: TagDictionary.translate(name)
+            val stored = nameRomaji[name]
+            when {
+                fixed != null -> result[name] = fixed
+                stored == null -> missing.add(name)
+                !stored.startsWith(FAILED_PREFIX) -> result[name] = stored
+                now - stored.removePrefix(FAILED_PREFIX).toLong() > RETRY_FAILED_MS -> missing.add(name)
+            }
+        }
+
+        if (missing.isNotEmpty()) {
+            val online = translateOnline(missing).filterValues { !TagDictionary.needsTranslation(it) }
+            result.putAll(online)
+            nameRomaji.putAll(missing.associateWith { online[it] ?: "$FAILED_PREFIX$now" })
+        }
+        return result
+    }
+
+    private suspend fun translateTitles(titles: List<String>): Map<String, String> {
+        val result = HashMap<String, String>()
+        val missing = ArrayList<String>()
+        for (title in titles.distinct().filter(TagDictionary::needsTranslation)) {
+            val known = titleTranslations[title]
+            if (known != null) result[title] = known else missing.add(title)
+        }
+        if (missing.isNotEmpty()) {
+            val online = translateOnline(missing)
+            titleTranslations.putAll(online)
+            result.putAll(online)
+        }
+        return result
+    }
+
+    /** Batch translation through Google's free endpoint; empty on any failure, the caller keeps the originals. */
+    private suspend fun translateOnline(texts: List<String>): Map<String, String> = runCatching {
+        val url = HttpUrl.Builder().scheme("https").host(TRANSLATE_HOST).addPathSegments("translate_a/single")
             .addQueryParameter("client", "gtx")
             .addQueryParameter("sl", "ja")
             .addQueryParameter("tl", "en")
             .addQueryParameter("dt", "t")
-            .addQueryParameter("q", names.joinToString("\n"))
             .build()
-        val body = client.get(url, Fetch.XHR).use { it.body.string() }
+        val body = FormBody.Builder().add("q", texts.joinToString("\n") { it.replace('\n', ' ') }).build()
+        val json = translateClient.post(url, Headers.headersOf(), Fetch.XHR, body).use { it.body.string() }
 
-        val wanted = names.toSet()
-        return jsonInstance.parseToJsonElement(body).jsonArray[0].jsonArray.mapNotNull { segment ->
-            val parts = segment.jsonArray
-            val original = parts[1].jsonPrimitive.content.trim()
-            val english = parts[0].jsonPrimitive.content.trim()
-            if (original in wanted && english.isNotEmpty()) original to english else null
+        // Long lines can come back split into several segments, so rebuild the lines before matching them up
+        val segments = jsonInstance.parseToJsonElement(json).jsonArray[0].jsonArray.map { it.jsonArray }
+        val translated = segments.joinToString("") { it[0].text() }.split('\n')
+        val originals = segments.joinToString("") { it[1].text() }.split('\n')
+        if (translated.size != originals.size) return@runCatching emptyMap()
+
+        originals.indices.mapNotNull { i ->
+            val original = originals[i].trim()
+            val english = translated[i].trim()
+            if (original in texts && english.isNotEmpty()) original to english else null
         }.toMap()
-    }
+    }.getOrDefault(emptyMap())
+
+    private fun JsonElement.text(): String = if (this is JsonNull) "" else jsonPrimitive.content
+
+    private val translateClient by lazy { client.newBuilder().callTimeout(15, TimeUnit.SECONDS).build() }
 
     // ================================ Pages ===============================
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
+        readTitles.putAll(mapOf(chapter.url to ""))
 
         return document.select("#post-hentai img").mapNotNull { it.imageUrl() }
             .mapIndexed { index, imageUrl -> Page(index, imageUrl = imageUrl) }
@@ -287,11 +394,17 @@ abstract class MomonGA :
 
     override fun getFilterList(data: JsonElement?) = FilterList(
         CategoryFilter(),
+        SortFilter(),
         Filter.Separator(),
-        Filter.Header("タグ・属性検索 (検索バーが空の時に有効)"),
-        TaxonomyTypeFilter(),
-        TaxonomyQueryFilter(),
+        Filter.Header("タグ検索 (Tags combine with the search bar and each other)"),
+        TaxonomyTypeFilter(1),
+        TaxonomyQueryFilter(1),
+        TaxonomyTypeFilter(2),
+        TaxonomyQueryFilter(2),
         QuickTagFilter(quickTags()),
+        Filter.Separator(),
+        HideOpenedFilter(),
+        HideReadFilter(),
     )
 
     private fun quickTags(): List<String> {
@@ -317,17 +430,54 @@ abstract class MomonGA :
             entries = arrayOf("Off", "Built-in dictionary", "Dictionary + online translation")
             entryValues = arrayOf(TRANSLATION_OFF, TRANSLATION_DICTIONARY, TRANSLATION_ONLINE)
             setDefaultValue(TRANSLATION_DICTIONARY)
-            summary = "%s\nShows Japanese tags as \"東方Project (Touhou Project)\". Online translation sends untranslated " +
-                "tag names to Google Translate. Applies to titles when their details are refreshed."
+            summary = "%s\nShows Japanese tags as \"東方Project (Touhou Project)\"; tapping still searches the original. " +
+                "Online sends untranslated tag names to Google Translate. Applies when a title's details are refreshed."
+        }.also(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_TITLE_TRANSLATION
+            title = "タイトル翻訳 (Title translation)"
+            entries = arrayOf("Off", "Details screen: 原題 (English title)", "Replace everywhere with English")
+            entryValues = arrayOf(TITLES_OFF, TITLES_DETAILS, TITLES_REPLACE)
+            setDefaultValue(TITLES_DETAILS)
+            summary = "%s\nUses Google Translate (one request per page or title, then cached). Separate from tag " +
+                "translation. Library entries keep their title until refreshed."
+        }.also(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_ROMANIZE_NAMES
+            title = "サークル・作者のローマ字 (Romaji for circles and authors)"
+            summary = "Shows \"ちーまろん (Chimaron)\". Each name is looked up online once and remembered; names that " +
+                "couldn't be romanized are retried after 30 days."
+            setDefaultValue(true)
+        }.also(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_NAME_FIXES
+            title = "名前の修正 (Fix names)"
+            summary = "One per line: original=replacement, e.g. フグタ家=Fuguta-ke. Wins over the dictionary and online " +
+                "results for tags and names."
+            dialogTitle = title
+            setDefaultValue("")
+            setOnBindEditTextListener { it.isSingleLine = false }
         }.also(screen::addPreference)
 
         EditTextPreference(screen.context).apply {
             key = PREF_QUICK_TAGS
             title = "クイックタグ (Quick tags)"
-            summary = "One per line (or comma separated): tag:, parody:, character:, circle:, artist: followed by the " +
-                "name, e.g. parody:東方Project. Leave empty for none."
+            summary = "One per line: tag:, parody:, character:, circle:, artist: followed by the name, e.g. " +
+                "parody:東方Project. Leave empty for none."
             dialogTitle = title
             setDefaultValue(DEFAULT_QUICK_TAGS.joinToString("\n"))
+            setOnBindEditTextListener { it.isSingleLine = false }
+        }.also(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_TITLE_BLACKLIST
+            title = "非表示キーワード (Hide titles containing)"
+            summary = "One keyword per line; titles containing any of them are hidden everywhere, e.g. AI生成."
+            dialogTitle = title
+            setDefaultValue("")
             setOnBindEditTextListener { it.isSingleLine = false }
         }.also(screen::addPreference)
     }
@@ -356,19 +506,32 @@ abstract class MomonGA :
     companion object {
         private val POST_PATH = Regex("""/[a-z]+/mo\d+/?""")
         private val ZONE = ZoneId.of("Asia/Tokyo")
+        private val NAME_GROUPS = setOf("サークル", "作者")
 
         private const val TRANSLATE_HOST = "translate.googleapis.com"
+        private const val FAILED_PREFIX = "\u0000failed:"
+        private const val RETRY_FAILED_MS = 30L * 24 * 60 * 60 * 1000
 
         private const val PREF_POPULAR_FEED = "popular_feed"
         private const val PREF_TRANSLATION = "tag_translation"
+        private const val PREF_TITLE_TRANSLATION = "title_translation"
+        private const val PREF_ROMANIZE_NAMES = "romanize_names"
+        private const val PREF_NAME_FIXES = "name_fixes"
         private const val PREF_QUICK_TAGS = "quick_tags"
+        private const val PREF_TITLE_BLACKLIST = "title_blacklist"
         private const val PREF_TAG_ROUTES = "tag_routes"
         private const val PREF_TRANSLATIONS = "tag_translations"
-        private const val MAX_ROUTES = 5000
-        private const val MAX_TRANSLATIONS = 5000
+        private const val PREF_TITLE_TRANSLATIONS = "title_translations"
+        private const val PREF_NAME_ROMAJI = "name_romaji"
+        private const val PREF_OPENED = "opened_titles"
+        private const val PREF_READ = "read_titles"
 
         private const val TRANSLATION_OFF = "off"
         private const val TRANSLATION_DICTIONARY = "dictionary"
         private const val TRANSLATION_ONLINE = "online"
+
+        private const val TITLES_OFF = "off"
+        private const val TITLES_DETAILS = "details"
+        private const val TITLES_REPLACE = "replace"
     }
 }

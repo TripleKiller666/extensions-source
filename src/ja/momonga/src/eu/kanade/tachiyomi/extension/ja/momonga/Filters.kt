@@ -10,15 +10,23 @@ class CategoryFilter :
     fun toUriPart() = CATEGORIES[state].second
 }
 
-class TaxonomyTypeFilter :
+class SortFilter :
     Filter.Select<String>(
-        "タグ種別 (Taxonomy)",
+        "並び順 (Sort)",
+        SORTS.map { it.first }.toTypedArray(),
+    ) {
+    fun toParams() = SORTS[state].second
+}
+
+class TaxonomyTypeFilter(number: Int) :
+    Filter.Select<String>(
+        "タグ$number 種別 (Tag $number type)",
         TAXONOMIES.map { it.first }.toTypedArray(),
     ) {
     fun toUriPart() = TAXONOMIES[state].second
 }
 
-class TaxonomyQueryFilter : Filter.Text("タグ名 / スラッグ (Tag / Slug)")
+class TaxonomyQueryFilter(number: Int) : Filter.Text("タグ$number 名前 (Tag $number name)")
 
 /** Entries use the search prefix syntax, e.g. `parody:東方Project`, so users can edit them in settings. */
 class QuickTagFilter(private val entries: List<String>) :
@@ -29,6 +37,10 @@ class QuickTagFilter(private val entries: List<String>) :
     fun selectedQuery(): String? = entries.getOrNull(state - 1)
 }
 
+class HideOpenedFilter : Filter.CheckBox("開いた作品を隠す (Hide titles I've opened)")
+
+class HideReadFilter : Filter.CheckBox("読んだ作品を隠す (Hide titles I've read)")
+
 private val CATEGORIES = arrayOf(
     "人気 (Popular)" to "popularity",
     "新着 (Latest)" to "",
@@ -37,6 +49,16 @@ private val CATEGORIES = arrayOf(
     "急上昇 (Trending)" to "trend",
     "コメント指数 (Comments)" to "comments",
     "高評価 (Top Rated)" to "rated",
+)
+
+/** Ranking pages have their own fixed order and ignore these. */
+val RANKINGS = setOf("popularity", "trend", "comments", "rated")
+
+private val SORTS = arrayOf(
+    "新着順 (Newest)" to emptyMap(),
+    "古い順 (Oldest)" to mapOf("order" to "asc"),
+    "タイトル順 (Title)" to mapOf("orderby" to "title", "order" to "asc"),
+    "コメント数順 (Most comments)" to mapOf("orderby" to "comment_count"),
 )
 
 private val TAXONOMIES = arrayOf(
