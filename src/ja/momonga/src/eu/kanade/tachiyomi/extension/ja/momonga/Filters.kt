@@ -91,3 +91,28 @@ val POPULAR_FEEDS = arrayOf(
     "高評価 (Top Rated)" to "rated",
     "コメント指数 (Comments)" to "comments",
 )
+
+class TagCheckBox(name: String, val slug: String) : Filter.CheckBox(name)
+
+class TagListFilter : Filter.Group<TagCheckBox>("タグ一覧 (Tag list)", TAG_LIST.map { (label, slug) -> TagCheckBox(label, slug) })
+
+class YearFilter(private val years: List<Int>) :
+    Filter.Select<String>(
+        "投稿年 (Year posted)",
+        arrayOf("指定なし (Any)") + years.map(Int::toString),
+    ) {
+    fun year(): Int? = years.getOrNull(state - 1)
+}
+
+class MonthFilter :
+    Filter.Select<String>(
+        "投稿月 (Month posted)",
+        arrayOf("通年 (Whole year)") + (1..12).map { "${it}月 (${MONTH_NAMES[it - 1]})" },
+    ) {
+    fun month(): Int? = state.takeIf { it > 0 }
+}
+
+private val MONTH_NAMES = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+/** The site went up in 2014; older galleries carry the date they were imported. */
+const val FIRST_YEAR = 2014

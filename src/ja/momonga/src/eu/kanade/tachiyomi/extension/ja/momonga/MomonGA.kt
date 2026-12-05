@@ -40,10 +40,13 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Response
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 
@@ -98,21 +101,117 @@ abstract class MomonGA :
             if (original != keyword && TagDictionary.needsTranslation(original)) keyword = original
         }
         terms += drawerTerms(filters)
+        val search = ParsedSearch(keyword, terms.distinct())
+        val category = filters.firstInstance<CategoryFilter>().toUriPart()
 
-        if (keyword.isEmpty() && terms.isEmpty()) {
-            val category = filters.firstInstance<CategoryFilter>().toUriPart()
-            val url = when {
-                category.isEmpty() -> Routes.latestUrl(baseUrl, page, sort)
-                category in RANKINGS -> Routes.categoryUrl(baseUrl, category, page)
-                else -> Routes.categoryUrl(baseUrl, category, page, sort)
-            }
-            return getListing(url, hide)
+        fun urlFor(sitePage: Int, sortParams: Map<String, String>): HttpUrl = when {
+            search.keyword.isNotEmpty() || search.terms.isNotEmpty() -> Routes.searchUrl(baseUrl, search, sortParams, sitePage)
+            category.isEmpty() -> Routes.latestUrl(baseUrl, sitePage, sortParams)
+            category in RANKINGS -> Routes.categoryUrl(baseUrl, category, sitePage)
+            else -> Routes.categoryUrl(baseUrl, category, sitePage, sortParams)
         }
-        return getListing(Routes.searchUrl(baseUrl, ParsedSearch(keyword, terms.distinct()), sort, page), hide)
+
+        val range = dateRange(filters)
+        if (range != null) {
+            // Month search needs a date-ordered list, so it overrides the sort and the ranking pages
+            val dateSort = mapOf("orderby" to "date")
+            val datedUrl: (Int) -> HttpUrl = if (search.keyword.isEmpty() && search.terms.isEmpty() && category in RANKINGS) {
+                { Routes.latestUrl(baseUrl, it, dateSort) }
+            } else {
+                { urlFor(it, dateSort) }
+            }
+            return getDateRangePage(datedUrl, page, range, hide)
+        }
+        return getListing(urlFor(page, sort), hide)
+    }
+
+    // ============================= Month search ===========================
+
+    /** Posts from [start] (inclusive) to [end] (exclusive), in epoch milliseconds. */
+    private class DateRange(val start: Long, val end: Long)
+
+    private fun dateRange(filters: FilterList): DateRange? {
+        val year = filters.firstInstanceOrNull<YearFilter>()?.year() ?: return null
+        val month = filters.firstInstanceOrNull<MonthFilter>()?.month()
+        val from = ZonedDateTime.of(year, month ?: 1, 1, 0, 0, 0, 0, ZONE)
+        val to = if (month != null) from.plusMonths(1) else from.plusYears(1)
+        return DateRange(from.toInstant().toEpochMilli(), to.toInstant().toEpochMilli())
+    }
+
+    // List pages carry no dates, so the site page where the month starts is found by binary search over post
+    // dates read from detail pages. The result is kept per query, so later pages cost one extra request at most.
+    private val dateRangeStarts = ConcurrentHashMap<String, Int>()
+    private val postDates = ConcurrentHashMap<String, Long>()
+
+    private suspend fun getDateRangePage(urlFor: (Int) -> HttpUrl, page: Int, range: DateRange, hide: HideOptions): MangasPage {
+        val key = "${urlFor(1)}|${range.start}|${range.end}"
+        val firstSitePage = dateRangeStarts[key] ?: findFirstSitePage(urlFor, range)?.also { dateRangeStarts[key] = it }
+            ?: return MangasPage(emptyList(), false)
+
+        val sitePage = fetchSitePage(urlFor(firstSitePage + page - 1)) ?: return MangasPage(emptyList(), false)
+        var entries = sitePage.entries
+        var hasNextPage = sitePage.hasNextPage
+        if (page == 1) entries = entries.drop(firstIndex(entries) { postDate(it) < range.end })
+        if (entries.isNotEmpty() && postDate(entries.last()) < range.start) {
+            entries = entries.take(firstIndex(entries) { postDate(it) < range.start })
+            hasNextPage = false
+        }
+        return finishPage(entries, hasNextPage, hide)
+    }
+
+    /** The first site page whose last post is older than the range's end, or null if nothing is. */
+    private suspend fun findFirstSitePage(urlFor: (Int) -> HttpUrl, range: DateRange): Int? {
+        val first = fetchSitePage(urlFor(1)) ?: return null
+        suspend fun lastDate(sitePage: Int): Long? {
+            val entries = (if (sitePage == 1) first else fetchSitePage(urlFor(sitePage)))?.entries
+            return entries?.lastOrNull()?.let { postDate(it) }
+        }
+
+        var low = 1
+        var high = first.lastPage
+        if ((lastDate(high) ?: return null) >= range.end) return null
+        while (low < high) {
+            val middle = (low + high) / 2
+            val date = lastDate(middle)
+            if (date == null || date < range.end) high = middle else low = middle + 1
+        }
+        return low
+    }
+
+    /** Index of the first entry matching [predicate] in a newest-first list (size if none). */
+    private suspend fun firstIndex(entries: List<SManga>, predicate: suspend (SManga) -> Boolean): Int {
+        var low = 0
+        var high = entries.size
+        while (low < high) {
+            val middle = (low + high) / 2
+            if (predicate(entries[middle])) high = middle else low = middle + 1
+        }
+        return low
+    }
+
+    private suspend fun postDate(manga: SManga): Long = postDates[manga.url] ?: run {
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        dateFormat.tryParseDateTime(document.selectFirst("#post-time")?.text(), ZONE).also { postDates[manga.url] = it }
+    }
+
+    private class SitePage(val entries: List<SManga>, val hasNextPage: Boolean, val lastPage: Int)
+
+    private suspend fun fetchSitePage(url: HttpUrl): SitePage? {
+        val response = client.get(url, Fetch.DOCUMENT, ensureSuccess = false)
+        if (response.code == 404) {
+            response.close()
+            return null
+        }
+        if (!response.isSuccessful) {
+            response.close()
+            throw Exception("HTTP error ${response.code}")
+        }
+        return parseSitePage(response.asJsoup())
     }
 
     private fun drawerTerms(filters: FilterList): List<Term> {
         val terms = ArrayList<Term>()
+        filters.firstInstanceOrNull<TagListFilter>()?.state?.filter { it.state }?.mapTo(terms) { Routes.termForSlug("tag", it.slug) }
         val types = filters.filterIsInstance<TaxonomyTypeFilter>()
         filters.filterIsInstance<TaxonomyQueryFilter>().forEachIndexed { index, field ->
             val name = field.state.trim()
@@ -135,16 +234,8 @@ abstract class MomonGA :
         ?: tagRoutes[Routes.stripTranslation(label).lowercase(Locale.ROOT)]
 
     private suspend fun getListing(url: HttpUrl, hide: HideOptions): MangasPage {
-        val response = client.get(url, Fetch.DOCUMENT, ensureSuccess = false)
-        if (response.code == 404) {
-            response.close()
-            return MangasPage(emptyList(), false)
-        }
-        if (!response.isSuccessful) {
-            response.close()
-            throw Exception("HTTP error ${response.code}")
-        }
-        return parseMangaList(response, hide)
+        val sitePage = fetchSitePage(url) ?: return MangasPage(emptyList(), false)
+        return finishPage(sitePage.entries, sitePage.hasNextPage, hide)
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -157,29 +248,40 @@ abstract class MomonGA :
 
     private class HideOptions(val opened: Boolean = false, val read: Boolean = false)
 
-    private suspend fun parseMangaList(response: Response, hide: HideOptions = HideOptions()): MangasPage {
-        val document = response.asJsoup()
-        val postList = document.selectFirst("div.post-list")
-            ?: return MangasPage(emptyList(), false)
-        val hasNextPage = document.selectFirst("div.wp-pagenavi > a.nextpostslink") != null
-        val blacklist = titleBlacklist()
+    private suspend fun parseMangaList(response: Response): MangasPage {
+        val sitePage = parseSitePage(response.asJsoup())
+        return finishPage(sitePage.entries, sitePage.hasNextPage, HideOptions())
+    }
+
+    private fun parseSitePage(document: Document): SitePage {
+        val postList = document.selectFirst("div.post-list") ?: return SitePage(emptyList(), false, 1)
+        val pagination = document.selectFirst("div.wp-pagenavi")
+        val lastPage = pagination?.select("a")?.mapNotNull { PAGE_NUMBER.find(it.attr("href"))?.groupValues?.get(1)?.toIntOrNull() }
+            ?.maxOrNull() ?: 1
 
         // The ranking pages repeat their list
         val seenUrls = HashSet<String>()
-        val mangas = postList.select("> a").mapNotNull { element ->
+        val entries = postList.select("> a").mapNotNull { element ->
             val href = element.absUrl("href")
             if (href.isEmpty() || !seenUrls.add(href)) return@mapNotNull null
-
-            val titleText = element.selectFirst("span")?.text()?.takeIf { it.isNotEmpty() }
-                ?: return@mapNotNull null
-            if (blacklist.any { titleText.contains(it, ignoreCase = true) }) return@mapNotNull null
+            val titleText = element.selectFirst("span")?.text()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
 
             SManga.create().apply {
                 setUrlWithoutDomain(href)
                 title = titleText
                 thumbnail_url = element.selectFirst("div.post-list-image > img")?.imageUrl()
             }
-        }.filterNot { (hide.opened && openedTitles[it.url] != null) || (hide.read && readTitles[it.url] != null) }
+        }
+        return SitePage(entries, pagination?.selectFirst("a.nextpostslink") != null, maxOf(lastPage, 1))
+    }
+
+    private suspend fun finishPage(entries: List<SManga>, hasNextPage: Boolean, hide: HideOptions): MangasPage {
+        val blacklist = titleBlacklist()
+        val mangas = entries.filterNot { manga ->
+            blacklist.any { manga.title.contains(it, ignoreCase = true) } ||
+                (hide.opened && openedTitles[manga.url] != null) ||
+                (hide.read && readTitles[manga.url] != null)
+        }
 
         if (titleMode() == TITLES_REPLACE) {
             val english = translateTitles(mangas.map { it.title })
@@ -402,6 +504,11 @@ abstract class MomonGA :
         TaxonomyTypeFilter(2),
         TaxonomyQueryFilter(2),
         QuickTagFilter(quickTags()),
+        TagListFilter(),
+        Filter.Separator(),
+        Filter.Header("投稿時期 (When it was posted; ignores the sort, first load takes a few seconds)"),
+        YearFilter((ZonedDateTime.now(ZONE).year downTo FIRST_YEAR).toList()),
+        MonthFilter(),
         Filter.Separator(),
         HideOpenedFilter(),
         HideReadFilter(),
@@ -505,6 +612,7 @@ abstract class MomonGA :
 
     companion object {
         private val POST_PATH = Regex("""/[a-z]+/mo\d+/?""")
+        private val PAGE_NUMBER = Regex("""/page/(\d+)/""")
         private val ZONE = ZoneId.of("Asia/Tokyo")
         private val NAME_GROUPS = setOf("サークル", "作者")
 
