@@ -20,8 +20,8 @@ raw_base = f"https://raw.githubusercontent.com/{repository}/repo"
 owner = repository.split("/")[0]
 
 info = json.loads((MODULE_DIR / "build/keiyoushi-source-info.json").read_text(encoding="utf-8"))
-apk = next((MODULE_DIR / "build/outputs/apk/release").glob("*.apk"))
-jar = next((MODULE_DIR / "build/outputs/jar/release").glob("*.jar"))
+apk = MODULE_DIR / f"build/outputs/apk/release/tachiyomi-{info['module']}-v{info['versionName']}.apk"
+jar = MODULE_DIR / f"build/outputs/jar/release/tachiyomi-{info['module']}-v{info['versionName']}.jar"
 icon = MODULE_DIR / "res/mipmap-xhdpi/ic_launcher.png"
 
 for sub in ("apk", "jar", "icon"):

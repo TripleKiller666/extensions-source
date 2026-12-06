@@ -78,12 +78,12 @@ abstract class MomonGA :
 
     // =============================== Browse ===============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val feed = preferences.getString(PREF_POPULAR_FEED, POPULAR_FEEDS[0].second)!!
         return parseMangaList(client.get(Routes.categoryUrl(baseUrl, feed, page), Fetch.DOCUMENT))
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = parseMangaList(client.get(Routes.latestUrl(baseUrl, page), Fetch.DOCUMENT))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = parseMangaList(client.get(Routes.latestUrl(baseUrl, page), Fetch.DOCUMENT))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val sort = filters.firstInstanceOrNull<SortFilter>()?.toParams().orEmpty()
@@ -241,7 +241,7 @@ abstract class MomonGA :
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host || !POST_PATH.matches(url.encodedPath)) return null
 
-        val manga = SManga.create().apply { this.url = url.encodedPath }
+        val manga = SManga(url = url.encodedPath, title = "")
         return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
             .apply { initialized = true }
     }
@@ -266,11 +266,8 @@ abstract class MomonGA :
             if (href.isEmpty() || !seenUrls.add(href)) return@mapNotNull null
             val titleText = element.selectFirst("span")?.text()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
 
-            SManga.create().apply {
-                setUrlWithoutDomain(href)
-                title = titleText
-                thumbnail_url = element.selectFirst("div.post-list-image > img")?.imageUrl()
-            }
+            SManga(url = "", title = titleText, thumbnailUrl = element.selectFirst("div.post-list-image > img")?.imageUrl())
+                .apply { setUrlWithoutDomain(href) }
         }
         return SitePage(entries, pagination?.selectFirst("a.nextpostslink") != null, maxOf(lastPage, 1))
     }
@@ -295,7 +292,7 @@ abstract class MomonGA :
 
     // =============================== Details ==============================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -324,8 +321,7 @@ abstract class MomonGA :
         }
 
         val originalTitle = document.selectFirst("#post-data > h1")?.text() ?: Routes.stripTranslation(manga.title)
-        val details = SManga.create().apply {
-            url = chapterUrl
+        val details = SManga(url = chapterUrl, title = originalTitle).apply {
             val descriptionBuilder = MarkdownDescription.Builder()
                 .info(document.selectFirst("#post-number")?.text())
             val genres = LinkedHashSet<String>()
@@ -351,18 +347,18 @@ abstract class MomonGA :
                 TITLES_REPLACE -> translateTitles(listOf(originalTitle))[originalTitle] ?: originalTitle
                 else -> originalTitle
             }
-            thumbnail_url = document.selectFirst("#post-hentai img")?.imageUrl()
-            status = SManga.COMPLETED
-            update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
+            thumbnailUrl = document.selectFirst("#post-hentai img")?.imageUrl()
+            status = SManga.Status.COMPLETED
+            updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
         }
         tagRoutes.putAll(routes)
 
-        val chapter = SChapter.create().apply {
-            name = "単一章"
-            chapterNumber = 1f
-            url = chapterUrl
-            dateUpload = dateFormat.tryParseDateTime(document.selectFirst("#post-time")?.text(), ZONE)
-        }
+        val chapter = SChapter(
+            url = chapterUrl,
+            name = "単一章",
+            chapterNumber = 1f,
+            dateUpload = dateFormat.tryParseDateTime(document.selectFirst("#post-time")?.text(), ZONE),
+        )
 
         return SMangaUpdate(details, listOf(chapter))
     }
