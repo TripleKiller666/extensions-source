@@ -33,8 +33,9 @@ jobs:
           sparse-checkout: .github/scripts
       - name: Check momon-ga.com still matches the extension
         run: |
-          python3 -m pip install --user --quiet beautifulsoup4
-          python3 .github/scripts/check-momonga-site.py
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet beautifulsoup4
+          /tmp/venv/bin/python .github/scripts/check-momonga-site.py
 
   build:
     runs-on: ubuntu-latest
@@ -137,8 +138,10 @@ jobs:
           else
             git worktree add --orphan -b repo repo-out
           fi
-          python3 -m pip install --user --quiet protobuf
-          python3 .github/scripts/publish-custom-momonga.py repo-out "${{ github.repository }}" "$SIGNING_FINGERPRINT" "${{ steps.sync.outputs.upstream_sha }}"
+          # The runner's system protobuf is too old for upstream's generated index_pb2
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet protobuf
+          /tmp/venv/bin/python .github/scripts/publish-custom-momonga.py repo-out "${{ github.repository }}" "$SIGNING_FINGERPRINT" "${{ steps.sync.outputs.upstream_sha }}"
           cd repo-out
           git add -A
           if git diff --cached --quiet; then
