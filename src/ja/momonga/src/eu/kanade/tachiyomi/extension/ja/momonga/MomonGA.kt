@@ -8,18 +8,18 @@ import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
-import keiyoushi.source.SMangaUpdate
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
 import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
@@ -242,7 +242,7 @@ abstract class MomonGA :
         if (url.host != baseUrl.toHttpUrl().host || !POST_PATH.matches(url.encodedPath)) return null
 
         val manga = SManga.create().apply { this.url = url.encodedPath }
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
             .apply { initialized = true }
     }
 
@@ -359,9 +359,9 @@ abstract class MomonGA :
 
         val chapter = SChapter.create().apply {
             name = "単一章"
-            chapter_number = 1f
+            chapterNumber = 1f
             url = chapterUrl
-            date_upload = dateFormat.tryParseDateTime(document.selectFirst("#post-time")?.text(), ZONE)
+            dateUpload = dateFormat.tryParseDateTime(document.selectFirst("#post-time")?.text(), ZONE)
         }
 
         return SMangaUpdate(details, listOf(chapter))
