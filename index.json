@@ -1,0 +1,33 @@
+{
+  "name": "TripleKiller666 MomonGA",
+  "badgeLabel": "MOMO",
+  "signingKey": "74dd27d9ad5d79fd2a1ac91b89fce742529d655969211244260f2af72d7f5250",
+  "contact": {
+    "website": "https://github.com/TripleKiller666/extensions-source"
+  },
+  "extensionList": {
+    "extensions": [
+      {
+        "name": "MomonGA",
+        "packageName": "eu.kanade.tachiyomi.extension.ja.momonga",
+        "resources": {
+          "apkUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/apk/tachiyomi-ja.momonga-v1.6.16.apk",
+          "iconUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/icon/eu.kanade.tachiyomi.extension.ja.momonga.png",
+          "jarUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/jar/tachiyomi-ja.momonga-v1.6.16.jar"
+        },
+        "extensionLib": "1.6",
+        "versionCode": "106016",
+        "versionName": "1.6.16",
+        "contentWarning": "CONTENT_WARNING_NSFW",
+        "sources": [
+          {
+            "id": "5332628982027198645",
+            "name": "momon:GA",
+            "language": "ja",
+            "homeUrl": "https://momon-ga.com"
+          }
+        ]
+      }
+    ]
+  }
+}
