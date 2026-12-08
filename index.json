@@ -11,20 +11,20 @@
         "name": "MomonGA",
         "packageName": "eu.kanade.tachiyomi.extension.ja.momonga",
         "resources": {
-          "apkUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/apk/tachiyomi-ja.momonga-v1.6.17.apk",
+          "apkUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/apk/tachiyomi-ja.momonga-v1.6.19.apk",
           "iconUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/icon/eu.kanade.tachiyomi.extension.ja.momonga.png",
-          "jarUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/jar/tachiyomi-ja.momonga-v1.6.17.jar"
+          "jarUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/jar/tachiyomi-ja.momonga-v1.6.19.jar"
         },
         "extensionLib": "1.6",
-        "versionCode": "106017",
-        "versionName": "1.6.17",
+        "versionCode": "106019",
+        "versionName": "1.6.19",
         "contentWarning": "CONTENT_WARNING_NSFW",
         "sources": [
           {
             "id": "5332628982027198645",
             "name": "momon:GA",
             "language": "ja",
-            "homeUrl": "https://momon-ga.com"
+            "homeUrl": "https://momon-ga.la"
           }
         ]
       }
