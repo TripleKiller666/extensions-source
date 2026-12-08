@@ -1,4 +1,4 @@
-"""Fail when momon-ga.com stops matching the selectors the MomonGA extension relies on."""
+"""Fail when momon-ga.la stops matching the selectors the MomonGA extension relies on."""
 
 import re
 import sys
@@ -7,7 +7,7 @@ import urllib.request
 
 from bs4 import BeautifulSoup
 
-BASE = "https://momon-ga.com"
+BASE = "https://momon-ga.la"
 UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
 problems: list[str] = []
 

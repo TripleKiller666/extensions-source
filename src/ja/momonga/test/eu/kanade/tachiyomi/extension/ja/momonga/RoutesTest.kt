@@ -4,9 +4,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-// Expected slugs and URLs were checked against momon-ga.com's own archive links and query handling.
+// Expected slugs and URLs were checked against momon-ga.la's own archive links and query handling.
 class RoutesTest {
-    private val base = "https://momon-ga.com"
+    private val base = "https://momon-ga.la"
     private val known = mapOf(
         "東方project" to "/parody/%e6%9d%b1%e6%96%b9project/",
         "東方project (touhou project)" to "/parody/%e6%9d%b1%e6%96%b9project/",
@@ -39,16 +39,16 @@ class RoutesTest {
 
     @Test
     fun plainSearchesStayKeywordSearches() {
-        assertEquals("https://momon-ga.com/?s=%E5%A7%89%20%E5%A6%B9", url("姉 妹"))
-        assertEquals("https://momon-ga.com/page/2/?s=glasses", url("glasses", page = 2))
+        assertEquals("https://momon-ga.la/?s=%E5%A7%89%20%E5%A6%B9", url("姉 妹"))
+        assertEquals("https://momon-ga.la/page/2/?s=glasses", url("glasses", page = 2))
     }
 
     @Test
     fun singleTagUsesItsArchive() {
-        assertEquals("https://momon-ga.com/parody/%e6%9d%b1%e6%96%b9project/", url("東方Project (Touhou Project)"))
-        assertEquals("https://momon-ga.com/tag/glasses/page/3/", url("tag:glasses", page = 3))
-        assertEquals("https://momon-ga.com/tag/big-breasts/?order=asc", url("big breasts", mapOf("order" to "asc")))
-        assertEquals("https://momon-ga.com/fanzine/", url("同人誌 (Doujinshi)"))
+        assertEquals("https://momon-ga.la/parody/%e6%9d%b1%e6%96%b9project/", url("東方Project (Touhou Project)"))
+        assertEquals("https://momon-ga.la/tag/glasses/page/3/", url("tag:glasses", page = 3))
+        assertEquals("https://momon-ga.la/tag/big-breasts/?order=asc", url("big breasts", mapOf("order" to "asc")))
+        assertEquals("https://momon-ga.la/fanzine/", url("同人誌 (Doujinshi)"))
     }
 
     @Test
@@ -58,15 +58,15 @@ class RoutesTest {
         assertEquals("姉", parsed.keyword)
         assertEquals(listOf("parody=東方project", "tag=big-breasts", "tag=glasses"), parsed.terms.map { it.toString() })
         assertEquals(
-            "https://momon-ga.com/?s=%E5%A7%89&parody=%E6%9D%B1%E6%96%B9project&tag=big-breasts+glasses",
+            "https://momon-ga.la/?s=%E5%A7%89&parody=%E6%9D%B1%E6%96%B9project&tag=big-breasts+glasses",
             url("東方Project (Touhou Project) big_breasts glasses \"姉\""),
         )
         assertEquals(
-            "https://momon-ga.com/page/2/?group=%E3%81%A1%E3%83%BC%E3%81%BE%E3%82%8D%E3%82%93&tag=big-breasts&orderby=comment_count",
+            "https://momon-ga.la/page/2/?group=%E3%81%A1%E3%83%BC%E3%81%BE%E3%82%8D%E3%82%93&tag=big-breasts&orderby=comment_count",
             url("ちーまろん (Chimaron) big_breasts", mapOf("orderby" to "comment_count"), page = 2),
         )
-        assertEquals("https://momon-ga.com/?s=%E5%A7%89", url("「姉」"))
-        assertEquals("https://momon-ga.com/?s=%E5%A7%89&category_name=fanzine", url("同人誌 (Doujinshi) \"姉\""))
+        assertEquals("https://momon-ga.la/?s=%E5%A7%89", url("「姉」"))
+        assertEquals("https://momon-ga.la/?s=%E5%A7%89&category_name=fanzine", url("同人誌 (Doujinshi) \"姉\""))
     }
 
     @Test
@@ -78,9 +78,9 @@ class RoutesTest {
 
     @Test
     fun otherUrls() {
-        assertEquals("https://momon-ga.com/?s=%20", Routes.latestUrl(base, 1).toString())
-        assertEquals("https://momon-ga.com/page/3/?s=%20&order=asc", Routes.latestUrl(base, 3, mapOf("order" to "asc")).toString())
-        assertEquals("https://momon-ga.com/trend/page/2/", Routes.categoryUrl(base, "trend", 2).toString())
+        assertEquals("https://momon-ga.la/?s=%20", Routes.latestUrl(base, 1).toString())
+        assertEquals("https://momon-ga.la/page/3/?s=%20&order=asc", Routes.latestUrl(base, 3, mapOf("order" to "asc")).toString())
+        assertEquals("https://momon-ga.la/trend/page/2/", Routes.categoryUrl(base, "trend", 2).toString())
     }
 
     @Test

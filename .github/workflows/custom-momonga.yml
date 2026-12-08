@@ -31,7 +31,7 @@ jobs:
         with:
           ref: custom-momonga
           sparse-checkout: .github/scripts
-      - name: Check momon-ga.com still matches the extension
+      - name: Check momon-ga.la still matches the extension
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet beautifulsoup4
