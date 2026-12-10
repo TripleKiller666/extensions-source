@@ -11,13 +11,13 @@
         "name": "MomonGA",
         "packageName": "eu.kanade.tachiyomi.extension.ja.momonga",
         "resources": {
-          "apkUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/apk/tachiyomi-ja.momonga-v1.6.19.apk",
+          "apkUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/apk/tachiyomi-ja.momonga-v1.6.22.apk",
           "iconUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/icon/eu.kanade.tachiyomi.extension.ja.momonga.png",
-          "jarUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/jar/tachiyomi-ja.momonga-v1.6.19.jar"
+          "jarUrl": "https://raw.githubusercontent.com/TripleKiller666/extensions-source/repo/jar/tachiyomi-ja.momonga-v1.6.22.jar"
         },
         "extensionLib": "1.6",
-        "versionCode": "106019",
-        "versionName": "1.6.19",
+        "versionCode": "106022",
+        "versionName": "1.6.22",
         "contentWarning": "CONTENT_WARNING_NSFW",
         "sources": [
           {
